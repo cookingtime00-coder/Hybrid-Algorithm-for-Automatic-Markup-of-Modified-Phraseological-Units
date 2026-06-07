@@ -1,0 +1,357 @@
+!pip install stanza pandas sentence-transformers python-docx openpyxl "numpy<2.0"
+
+import pandas as pd
+import re
+import stanza
+import torch
+from sentence_transformers import SentenceTransformer, util
+
+# ============ СЛОВНИК ОБСЦЕННОЙ ЛЕКСИКИ ============
+OBSCENE_LEXICON = {
+    'е*ать': ['е*у', 'е*ёшь', 'е*ёт', 'е*ём', 'е*ёте', 'е*ут', 'е*ал', 'е*ала',
+              'е*ало', 'е*али', 'е*и', 'е*ите', 'е*ущий', 'е*ущая', 'е*ущее',
+              'е*ущие', 'е*авший', 'е*авшая', 'е*авшее', 'е*авшие', 'ё*анный',
+              'ё*анная', 'ё*анное', 'ё*анные', 'е*аный', 'е*аная', 'е*аное',
+              'е*аные', 'е*я', 'е*ав', 'е*авши'],
+    'г*вно': ['г*вно', 'г*вна', 'г*вну', 'г*вном', 'г*вне'],
+    'ж*па': ['ж*па', 'ж*пы', 'ж*пе', 'ж*пу', 'ж*пой', 'ж*пою', 'ж*пе',
+             'ж*пы', 'ж*п', 'ж*пам', 'ж*пами', 'ж*пах'],
+    'з***ица': ['з***ица', 'з***ицы', 'з***ице', 'з***ицу', 'з***ицей',
+                'з***ицею', 'з***ице', 'з***ицы', 'з***иц', 'з***ицам',
+                'з***ицами', 'з***ицах'],
+    'х**': ['х**', 'х**', 'х**', 'х**м', 'х**', 'х**', 'х**в', 'х**м',
+            'х**', 'х**ми', 'х**х'],
+    'х*рня': ['х*рня', 'х*рни', 'х*рне', 'х*рню', 'х*рнёй', 'х*рнёю',
+              'х*рне', 'х*рни', 'х*рней', 'х*рням', 'х*рнями', 'х*рнях'],
+    'ху***': ['ху***', 'ху***', 'ху***', 'ху***й', 'ху***ю', 'ху***',
+              'ху***', 'ху***й', 'ху***м', 'ху***', 'ху***ми', 'ху***х'],
+}
+
+OBSCENE_FORMS = set()
+for lemma, forms in OBSCENE_LEXICON.items():
+    OBSCENE_FORMS.update(forms)
+    OBSCENE_FORMS.add(lemma)
+
+# ============ ГЛОССЫ И МЕСТОИМЕНИЯ ============
+GLOSS_MAP = {
+    'NOM': ('Case', 'Nom'), 'GEN': ('Case', 'Gen'), 'DAT': ('Case', 'Dat'),
+    'ACC': ('Case', 'Acc'), 'INS': ('Case', 'Ins'), 'LOC': ('Case', 'Loc'),
+    'SG': ('Number', 'Sing'), 'PL': ('Number', 'Plur'),
+    'M': ('Gender', 'Masc'), 'F': ('Gender', 'Fem'), 'N': ('Gender', 'Neut'),
+    'INF': ('VerbForm', 'Inf'), 'IMP': ('Mood', 'Imp'), 'PST': ('Tense', 'Past'),
+    'PERS': ('PronType', 'Prs'), 'POSS': ('Poss', 'Yes'), 'NOUN': ('upos', 'NOUN')
+}
+
+PRONOUNS_BY_CASE = {
+    'DAT': ['мне', 'тебе', 'ему', 'ей', 'ему', 'нам', 'вам', 'им'],
+    'ACC': ['меня', 'тебя', 'его', 'её', 'его', 'нас', 'вас', 'их'],
+    'GEN': ['меня', 'тебя', 'его', 'её', 'его', 'нас', 'вас', 'их'],
+    'INS': ['мной', 'тобой', 'им', 'ей', 'им', 'нами', 'вами', 'ими'],
+    'LOC': ['мне', 'тебе', 'нём', 'ней', 'нём', 'нас', 'вас', 'них'],
+}
+
+POSS_PRONOUNS_BY_CASE = {
+    'LOC': ['моём', 'моей', 'моём', 'моих', 'твоём', 'твоей', 'твоём', 'твоих',
+            'нашем', 'нашей', 'нашем', 'наших', 'вашем', 'вашей', 'вашем', 'ваших',
+            'его', 'её', 'их'],
+    'ACC': ['мой', 'мою', 'моё', 'мои', 'твой', 'твою', 'твоё', 'твои',
+            'наш', 'нашу', 'наше', 'наши', 'ваш', 'вашу', 'ваше', 'ваши',
+            'его', 'её', 'их'],
+}
+
+FILES = {
+    'template': 'итоговый_словник.csv',
+    'input': 'тестовая_2.xlsx',
+}
+
+print("Загрузка лингвистических моделей...")
+use_gpu = torch.cuda.is_available()
+stanza.download('ru')
+nlp = stanza.Pipeline('ru', processors='tokenize,pos,lemma', use_gpu=use_gpu, verbose=False)
+sbert = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2')
+if use_gpu:
+    sbert = sbert.to('cuda')
+
+def normalize_obscene(word):
+    word_lower = word.lower()
+    for canonical, forms in OBSCENE_LEXICON.items():
+        if word_lower in forms or word_lower == canonical:
+            return canonical
+    return word_lower
+
+class FlexibleGlossEngine:
+    def __init__(self, files):
+        self.files = files
+        self.kb = self._build_kb()
+
+    def _build_kb(self):
+        print("Сборка базы знаний...")
+        df = pd.read_csv(self.files['template'], sep=';', encoding='utf-8-sig')
+        kb = []
+
+        for _, row in df.iterrows():
+            raw_construct = str(row['Конструкция'])
+            elements = []
+
+            pattern = r'\[([^\]]+)\]|\{([^\}]+)\}|([^\s\[\]\{\}]+)'
+            matches = re.findall(pattern, raw_construct)
+
+            for match in matches:
+                if match[0]:
+                    content = match[0]
+                    required = True
+                elif match[1]:
+                    content = match[1]
+                    required = False
+                else:
+                    content = match[2]
+                    required = True
+
+
+                forbidden = None
+                if '!IMP' in content:
+                    forbidden = 'IMP'
+                    content = content.replace('!IMP', '')
+
+                variants = []
+                for v in content.split('|'):
+                    parts = v.split('.')
+                    lemma = parts[0].lower()
+                    if lemma in OBSCENE_FORMS:
+                        lemma = normalize_obscene(lemma)
+                    tags = parts[1:] if len(parts) > 1 else []
+                    variants.append({'lemma': lemma, 'tags': tags, 'forbidden': forbidden})
+
+                elements.append({
+                    'variants': variants,
+                    'required': required
+                })
+
+            ideals = [c.strip() for c in str(row['Идеальные контексты']).split(';') if len(c) > 5]
+
+            kb.append({
+                'inv': row['Инвариант (Лемма)'],
+                'elements': elements,
+                'ideal_embs': sbert.encode(ideals, convert_to_tensor=True) if ideals else None
+            })
+
+        return kb
+
+    def check_gloss_flexible(self, word_obj, required_tags):
+        if not required_tags:
+            return True, 0
+
+        word_feats = word_obj.feats if hasattr(word_obj, 'feats') and word_obj.feats else ""
+        upos = word_obj.upos if hasattr(word_obj, 'upos') else ""
+        word_lemma = word_obj.lemma.lower()
+
+        failed_tags = []
+
+        for tag in required_tags:
+            if tag == 'PRON.PERS.DAT':
+                if word_lemma not in PRONOUNS_BY_CASE['DAT']:
+                    failed_tags.append(tag)
+                continue
+            elif tag == 'PRON.PERS.ACC':
+                if word_lemma not in PRONOUNS_BY_CASE['ACC']:
+                    failed_tags.append(tag)
+                continue
+            elif tag == 'PRON.PERS.GEN':
+                if word_lemma not in PRONOUNS_BY_CASE['GEN']:
+                    failed_tags.append(tag)
+                continue
+            elif tag == 'PRON.PERS.INS':
+                if word_lemma not in PRONOUNS_BY_CASE['INS']:
+                    failed_tags.append(tag)
+                continue
+            elif tag == 'PRON.POSS.LOC':
+                if word_lemma not in POSS_PRONOUNS_BY_CASE['LOC']:
+                    failed_tags.append(tag)
+                continue
+            elif tag == 'PRON.POSS.ACC':
+                if word_lemma not in POSS_PRONOUNS_BY_CASE['ACC']:
+                    failed_tags.append(tag)
+                continue
+
+            if tag not in GLOSS_MAP:
+                continue
+
+            feat_category, feat_value = GLOSS_MAP[tag]
+
+            if feat_category == 'upos':
+                if upos != feat_value:
+                    failed_tags.append(tag)
+            else:
+                if f"{feat_category}={feat_value}" not in word_feats:
+                    failed_tags.append(tag)
+
+        if len(failed_tags) == 0:
+            return True, 0
+        else:
+            return False, len(failed_tags)
+
+    def word_matches_variant_flexible(self, word, variant):
+        if variant.get('forbidden') == 'IMP':
+            if word.upos == 'VERB' and word.feats and 'Mood=Imp' in word.feats:
+                return False, 1
+
+        word_lemma = word.lemma.lower()
+        if word_lemma in OBSCENE_FORMS:
+            word_lemma = normalize_obscene(word_lemma)
+
+        if word_lemma != variant['lemma']:
+            return False, 1
+
+        gloss_ok, gloss_penalty = self.check_gloss_flexible(word, variant['tags'])
+        return True, gloss_penalty
+
+    def check_phrase_in_sentence_with_window(self, words, phrase, max_window=8, max_penalty=2):
+        """
+        Проверяет наличие всех обязательных элементов В ПРЕДЕЛАХ ОКНА max_window слов.
+        """
+        # Сначала собираем все возможные совпадения для каждого элемента
+        element_matches = []  # список списков: для каждого элемента — список (индекс, штраф)
+
+        for element in phrase['elements']:
+            if not element['required']:
+                continue
+
+            variants = element['variants']
+            matches_for_element = []
+
+            for i, w in enumerate(words):
+                for variant in variants:
+                    matches, penalty = self.word_matches_variant_flexible(w, variant)
+                    if matches:
+                        matches_for_element.append((i, penalty))
+                        break  # берём первое совпадение для этого слова
+
+            if not matches_for_element:
+                return False, 999, set()  # элемент не найден вообще
+            element_matches.append(matches_for_element)
+
+        # Перебираем комбинации, чтобы найти минимальный span
+        from itertools import product
+
+        best_span = float('inf')
+        best_indices = None
+        best_penalty = float('inf')
+
+        for combination in product(*element_matches):
+            indices = [c[0] for c in combination]
+            penalties = [c[1] for c in combination]
+
+            span = max(indices) - min(indices)
+            total_penalty = sum(penalties)
+
+            if span <= max_window and span < best_span:
+                best_span = span
+                best_indices = indices
+                best_penalty = total_penalty
+            elif span <= max_window and span == best_span and total_penalty < best_penalty:
+                best_indices = indices
+                best_penalty = total_penalty
+
+        if best_indices is None:
+            return False, 999, set()
+
+        avg_penalty = best_penalty / len(phrase['elements'])
+        return avg_penalty <= max_penalty, avg_penalty, set(best_indices)
+
+    def extract_local_context(self, words, used_indices, window=3):
+        """Извлекает контекст вокруг найденных слов"""
+        if not used_indices:
+            return None
+
+        min_idx = max(0, min(used_indices) - window)
+        max_idx = min(len(words), max(used_indices) + window + 1)
+
+        context_parts = [words[i].text for i in range(min_idx, max_idx)]
+        return ' '.join(context_parts)
+
+    def run(self, similarity_threshold=0.50, phrase_window=8, context_window=3):
+        df_in = pd.read_excel(self.files['input'])
+        col = [c for c in df_in.columns if 'Frase' in str(c)][0]
+        sentences = df_in[col].astype(str).tolist()
+
+        print(f"Анализ {len(sentences)} предложений...")
+        print(f"Окно поиска ФК: {phrase_window} слов")
+        print(f"Окно контекста для семантики: {context_window} слов")
+        print(f"Порог сходства: {similarity_threshold}")
+
+        # Разбираем все предложения
+        all_words_data = []
+        for idx, text in enumerate(sentences):
+            doc = nlp(text)
+            words = [w for sent in doc.sentences for w in sent.words]
+            all_words_data.append(words)
+            if (idx + 1) % 200 == 0:
+                print(f"  Разобрано {idx + 1}/{len(sentences)}")
+
+        print("Поиск фразеологизмов...")
+        results = []
+
+        for idx, (text, words) in enumerate(zip(sentences, all_words_data)):
+            for phrase in self.kb:
+                found, penalty, used_indices = self.check_phrase_in_sentence_with_window(
+                    words, phrase, max_window=phrase_window, max_penalty=2
+                )
+
+                if found and used_indices:
+                    local_context = self.extract_local_context(words, used_indices, window=context_window)
+
+                    if phrase['ideal_embs'] is not None and len(phrase['ideal_embs']) > 0:
+                        local_emb = sbert.encode([local_context], convert_to_tensor=True)
+                        sim = torch.max(util.cos_sim(local_emb, phrase['ideal_embs'])).item()
+                        adjusted_sim = sim * (1 - penalty * 0.1)
+
+                        if adjusted_sim > similarity_threshold:
+                            results.append({
+                                'Инвариант': phrase['inv'],
+                                'Контекст': text[:200] + '...' if len(text) > 200 else text,
+                                'Локальный_контекст': local_context,
+                                'Сходство': round(adjusted_sim, 2),
+                                'Штраф': round(penalty, 2)
+                            })
+                    else:
+                        results.append({
+                            'Инвариант': phrase['inv'],
+                            'Контекст': text[:200] + '...' if len(text) > 200 else text,
+                            'Локальный_контекст': local_context,
+                            'Сходство': 0.75,
+                            'Штраф': round(penalty, 2)
+                        })
+
+            if (idx + 1) % 100 == 0:
+                print(f"  Обработано {idx + 1}/{len(sentences)}, найдено {len(results)} совпадений")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+        # Убираем дубликаты (один и тот же ФК в одном предложении)
+        unique_results = []
+        seen = set()
+        for r in results:
+            key = (r['Инвариант'], r['Контекст'][:50])
+            if key not in seen:
+                seen.add(key)
+                unique_results.append(r)
+
+        # Сохраняем
+        pd.DataFrame(unique_results).to_excel('FLEXIBLE_RESULTS_WINDOW_FINAL.xlsx', index=False)
+        print(f"\n✅ Готово! Найдено {len(unique_results)} совпадений.")
+
+        if unique_results:
+            print("\n📊 Статистика по найденным фразеологизмам:")
+            stats = pd.DataFrame(unique_results)['Инвариант'].value_counts()
+            print(stats)
+
+        return unique_results
+
+# Запуск
+print("\n" + "="*60)
+print("ЗАПУСК С ОГРАНИЧЕНИЕМ ПО ОКНУ (8 слов)")
+print("Леммы ищутся только в пределах окна")
+print("="*60)
+
+engine = FlexibleGlossEngine(FILES)
+results = engine.run(similarity_threshold=0.50, phrase_window=8, context_window=3)
